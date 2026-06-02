@@ -1,967 +1,1298 @@
 #include <Arduino.h>
 #include <DS1302.h>
+#include <EEPROM.h>
 #include <LiquidCrystal.h>
 #include <U8g2lib.h>
 #include "Config.h"
 
-// ==================== 编译开关 ====================
-#define USE_OLED_CLOCK       // 启用OLED模拟时钟
-#define USE_KALMAN_FILTER    // 启用卡尔曼滤波
-#define USE_MUSIC            // 启用音乐功能
-#define USE_HOURLY_CHIME     // 启用整点报时
-#define USE_TEMP_ALARM       // 启用温度报警
-// #define USE_GAME           // 启用游戏功能(如果需要)
-
-// ==================== 全局对象 ====================
+// Hardware objects
 LiquidCrystal lcd(LCD_RS_PIN, LCD_EN_PIN, LCD_D4_PIN, LCD_D5_PIN, LCD_D6_PIN, LCD_D7_PIN);
 DS1302 rtc(DS1302_CE_PIN, DS1302_IO_PIN, DS1302_SCLK_PIN);
-
-#ifdef USE_OLED_CLOCK
 U8G2_SSD1306_128X64_NONAME_1_SW_I2C u8g2(U8G2_R0, SW_I2C_PIN_SCL, SW_I2C_PIN_SDA, OLED_PIN_RST);
-#endif
 
-// ==================== 数据结构 ====================
 struct DateTime {
-    int year, month, day, hour, minute, second, dayOfWeek;
+    int year;
+    byte month;
+    byte day;
+    byte hour;
+    byte minute;
+    byte second;
+    byte dayOfWeek; // 1 Mon ... 7 Sun
 };
 
-struct ClockState {
-    DateTime currentTime;
-    float temperature;
-    float temperatureFiltered;
-    float kalmanX, kalmanP;
-    unsigned long lastDisplayUpdate = 0;
-    unsigned long lastSecondUpdate = 0;
-    int lastSecondDisplayed = -1;
+struct AlarmConfig {
+    byte enabled;
+    byte hour;
+    byte minute;
+    byte weekdaysMask; // bit0 Mon ... bit6 Sun
+    byte melody;
 };
 
-// ==================== 全局变量 ====================
-ClockState state;
+struct DailyStats {
+    byte day;
+    byte focusSessions;
+    unsigned int focusMinutes;
+    byte snoozeCount;
+    byte quickStops;
+    byte gamesPlayed;
+    byte habitMask;
+};
 
-int alarmHour = 7;
-int alarmMinute = 30;
-float alarmTempThreshold = DEFAULT_ALARM_TEMP;
-bool alarmActive = false;
-unsigned long alarmStartTime = 0;
-unsigned long hourlyChimeLastHour = 25;
-unsigned long tempAlarmLastTime = 0;
+struct PersistData {
+    byte magic;
+    byte version;
+    AlarmConfig alarms[MAX_ALARMS];
+    byte birthdayMonth;
+    byte birthdayDay;
+    float tempThreshold;
+};
 
+struct ButtonEvent {
+    bool choosePress;
+    bool addPress;
+    bool minusPress;
+    bool chooseLong;
+    bool addLong;
+    bool minusLong;
+    bool addMinusCombo;
+};
+
+enum SystemMode : byte {
+    MODE_NORMAL,
+    MODE_MENU,
+    MODE_SET_TIME,
+    MODE_SET_ALARM,
+    MODE_ALARM_RINGING,
+    MODE_STOPWATCH,
+    MODE_COUNTDOWN_SET,
+    MODE_COUNTDOWN_RUN,
+    MODE_POMODORO,
+    MODE_HABITS,
+    MODE_GAME,
+    MODE_SPECIAL_DAY,
+    MODE_DAILY_SUMMARY
+};
+
+enum MenuItem : byte {
+    MENU_SET_TIME,
+    MENU_ALARMS,
+    MENU_POMODORO,
+    MENU_HABITS,
+    MENU_STOPWATCH,
+    MENU_COUNTDOWN,
+    MENU_GAME,
+    MENU_SUMMARY,
+    MENU_COUNT
+};
+
+enum PomodoroState : byte {
+    POMO_IDLE,
+    POMO_FOCUS,
+    POMO_BREAK,
+    POMO_DONE
+};
+
+struct FallingStar {
+    int x;
+    int y;
+    byte speed;
+};
+
+DateTime nowTime;
+PersistData cfg;
+DailyStats stats;
+SystemMode mode = MODE_NORMAL;
+MenuItem menuIndex = MENU_SET_TIME;
+
+float temperatureFiltered = 0.0f;
+float kalmanX = 0.0f;
+float kalmanP = 1.0f;
+unsigned long lastLCDUpdate = 0;
+unsigned long lastOLEDUpdate = 0;
+unsigned long lastTempAlarm = 0;
+int lastSecondDisplayed = -1;
+byte lastSummaryDay = 0;
+byte lastSpecialDay = 0;
+int lastAlarmMinute[MAX_ALARMS] = {-1, -1, -1};
+byte lastChimeHour = 255;
+
+ButtonEvent buttons;
+bool rawPrev[3] = {HIGH, HIGH, HIGH};
+bool stableState[3] = {HIGH, HIGH, HIGH};
+unsigned long lastDebounce[3] = {0, 0, 0};
+unsigned long pressStart[3] = {0, 0, 0};
+bool longFired[3] = {false, false, false};
+unsigned long lastComboTime = 0;
+
+DateTime editTime;
+byte settingStep = 0;
+byte editingAlarm = 0;
+
+byte activeAlarm = 0;
+byte ringAttempt = 0;
+byte melodyIndex = 0;
+byte melodyNote = 0;
+bool melodyPlaying = false;
+unsigned long melodyNextTime = 0;
+unsigned long alarmRingStart = 0;
+unsigned long snoozeUntil = 0;
+bool alarmSnoozing = false;
+
+unsigned long stopwatchStart = 0;
+unsigned long stopwatchElapsed = 0;
 bool stopwatchRunning = false;
-unsigned long stopwatchStartTime = 0;
-unsigned long stopwatchPausedTime = 0;
+unsigned long lapTimes[MAX_LAPS] = {0, 0, 0};
+byte lapCount = 0;
 
+byte countdownH = 0;
+byte countdownM = 0;
+byte countdownS = 0;
+unsigned long countdownRemaining = 0;
+unsigned long countdownLastTick = 0;
 bool countdownRunning = false;
-int countdownHours = 0, countdownMinutes = 0, countdownSeconds = 0;
-unsigned long countdownTargetTime = 0;
-unsigned long countdownBeepStartTime = 0;
-bool countdownBeeping = false;
+bool countdownFinished = false;
+unsigned long countdownBeepStart = 0;
 
-// ==================== 系统模式 ====================
-enum class SystemMode {
-    NORMAL, SET_TIME, SET_ALARM,
-    STOPWATCH, COUNTDOWN_SET, COUNTDOWN_RUNNING,
-    TEMP_DISPLAY
+PomodoroState pomoState = POMO_IDLE;
+unsigned long pomoRemaining = POMODORO_FOCUS_MIN * 60UL;
+unsigned long pomoLastTick = 0;
+
+FallingStar star = {20, 0, 2};
+int basketX = 56;
+byte gameScore = 0;
+byte gameLives = 3;
+bool gameRunning = false;
+unsigned long lastGameTick = 0;
+
+const char weekdayNames[] PROGMEM = "MonTueWedThuFriSatSun";
+const char menuText[][13] PROGMEM = {
+    "Set Time",
+    "Alarms",
+    "Pomodoro",
+    "Habits",
+    "Stopwatch",
+    "Countdown",
+    "Star Game",
+    "Summary"
 };
-SystemMode currentMode = SystemMode::NORMAL;
-int settingStep = 0;
-unsigned long settingEntryTime = 0;
-DateTime tempDateTime;
 
-// ==================== 按键状态 ====================
-unsigned long btnChooseTime = 0, btnAddTime = 0, btnMinusTime = 0;
-bool btnAddLongPressed = false, btnMinusLongPressed = false;
-unsigned long btnAddStartTime = 0, btnMinusStartTime = 0;
+const char habitText[][9] PROGMEM = {
+    "Study",
+    "Exercise",
+    "Read"
+};
 
-// ==================== OLED时钟参数 ====================
-#ifdef USE_OLED_CLOCK
-const int OLED_CENTER_X = 64;
-const int OLED_CENTER_Y = 32;
-const int OLED_RADIUS = 28;
-const int HOUR_HAND_LEN = 15;
-const int MINUTE_HAND_LEN = 20;
-const int SECOND_HAND_LEN = 24;
-#endif
-
-// ==================== 音乐数据 (小星星) ====================
-#ifdef USE_MUSIC
-const int melody[] PROGMEM = {
-    NOTE_C4, NOTE_C4, NOTE_G4, NOTE_G4, NOTE_A4, NOTE_A4, NOTE_G4,
-    NOTE_F4, NOTE_F4, NOTE_E4, NOTE_E4, NOTE_D4, NOTE_D4, NOTE_C4,
-    NOTE_G4, NOTE_G4, NOTE_F4, NOTE_F4, NOTE_E4, NOTE_E4, NOTE_D4,
-    NOTE_G4, NOTE_G4, NOTE_F4, NOTE_F4, NOTE_E4, NOTE_E4, NOTE_D4,
+const int melodyBright[] PROGMEM = {
     NOTE_C4, NOTE_C4, NOTE_G4, NOTE_G4, NOTE_A4, NOTE_A4, NOTE_G4,
     NOTE_F4, NOTE_F4, NOTE_E4, NOTE_E4, NOTE_D4, NOTE_D4, NOTE_C4
 };
-const int durations[] PROGMEM = {
-    500, 500, 500, 500, 500, 500, 1000,
-    500, 500, 500, 500, 500, 500, 1000,
-    500, 500, 500, 500, 500, 500, 1000,
-    500, 500, 500, 500, 500, 500, 1000,
-    500, 500, 500, 500, 500, 500, 1000,
-    500, 500, 500, 500, 500, 500, 1000
+const int durBright[] PROGMEM = {
+    220, 220, 220, 220, 220, 220, 420,
+    220, 220, 220, 220, 220, 220, 420
 };
-const int songLength = sizeof(melody) / sizeof(int);
-volatile bool musicShouldStop = false;
-#endif
+const int melodyRise[] PROGMEM = {
+    NOTE_C4, NOTE_D4, NOTE_E4, NOTE_F4, NOTE_G4, NOTE_A4, NOTE_C5, NOTE_REST
+};
+const int durRise[] PROGMEM = {
+    150, 150, 150, 150, 150, 150, 280, 120
+};
+const int melodyUrgent[] PROGMEM = {
+    NOTE_C5, NOTE_REST, NOTE_C5, NOTE_REST, NOTE_G4, NOTE_REST, NOTE_G4, NOTE_REST
+};
+const int durUrgent[] PROGMEM = {
+    120, 80, 120, 80, 120, 80, 120, 260
+};
 
-// ==================== 函数声明 ====================
+const byte iconCake[] PROGMEM = {
+    0x18,0x18,0x00,0x24,0x24,0x7E,0x5A,0x7E,
+    0x42,0x7E,0x81,0xFF,0x81,0xFF,0x00,0x00
+};
+const byte iconGift[] PROGMEM = {
+    0x24,0x5A,0x24,0xFF,0x99,0x99,0xFF,0x99,
+    0x99,0x99,0xFF,0x99,0x99,0xFF,0x00,0x00
+};
+const byte iconSmile[] PROGMEM = {
+    0x3C,0x42,0xA5,0x81,0xA5,0x99,0x42,0x3C
+};
+
 void readTime();
 void readTemperature();
 void calculateDayOfWeek(DateTime& dt);
-String getWeekdayString(int dow);
-int daysInMonth(int year, int month);
-
-void displayLCDNormal();
-void displayLCDSetTime();
-void displayLCDStopwatch(unsigned long elapsed);
-void displayLCDCountdown(unsigned long remaining, bool isBeeping);
-void displayLCDSetAlarm();
-
-#ifdef USE_OLED_CLOCK
-void initOLED();
-void displayOLEDClock(int h, int m, int s);
-#endif
-
-void enterTimeSetting();
-void enterAlarmSetting();
-void enterStopwatch();
-void enterCountdownSet();
-void exitSettings(bool save);
-
-void handleTimeSetting();
-void handleAlarmSetting();
+byte daysInMonth(int year, byte month);
+void weekdayToBuffer(byte dow, char* out);
+void lcdPrintPadded(const char* text);
+void print2(byte value);
+void print4(int value);
+void formatDuration(unsigned long seconds, char* out);
+void loadConfig();
+void saveConfig();
+void resetDailyIfNeeded();
+void readButtons();
+void clearButtonEvents();
+void enterMode(SystemMode next);
+void exitToNormal();
+void drawOLEDClock();
+void drawSpecialOLED(byte type);
+void drawSummaryOLED();
+void drawGameOLED();
+void showMenu();
+void handleNormal();
+void handleMenu();
+void handleSetTime();
+void handleSetAlarm();
+void handleAlarmScheduler();
+void checkHourlyChime();
+void checkTemperatureAlarm();
+void enterAlarm(byte alarmIndex);
+void handleAlarmRinging();
+void updateMelody();
+void startMelody(byte idx);
+void stopMelody();
 void handleStopwatch();
 void handleCountdownSet();
-void handleCountdownRunning();
-
-void checkHourlyChime();
-void checkAlarmTrigger();
-void handleActiveAlarm();
-void checkTemperatureAlarm();
-
-bool checkButtonPress(int pin, unsigned long& lastTime, unsigned long debounce);
-bool checkButtonHold(int pin, unsigned long& lastTime, unsigned long interval);
-bool checkLongPress(int pin, bool& state, unsigned long& startTime, unsigned long threshold);
-bool checkMultiPress(int pin1, int pin2, unsigned long& lastTime, unsigned long debounce);
-
-#ifdef USE_MUSIC
-void playMusic();
-void stopMusic();
-#endif
-
-#ifdef USE_KALMAN_FILTER
+void handleCountdownRun();
+void handlePomodoro();
+void handleHabits();
+void handleGame();
+void showSpecialDay(byte type);
+void handleSpecialDay();
+void showDailySummary(bool markShown);
+void handleDailySummary();
+void checkSpecialDay();
+void checkDailySummary();
 float kalmanFilter(float measurement);
-#endif
+void drawCentered(const char* text, byte y);
+void drawFireworks();
+void resetGame();
 
-// ==================== 设置 ====================
 void setup() {
-    // LCD引脚
-    pinMode(LCD_RS_PIN, OUTPUT);
-    pinMode(LCD_EN_PIN, OUTPUT);
-    pinMode(LCD_D4_PIN, OUTPUT);
-    pinMode(LCD_D5_PIN, OUTPUT);
-    pinMode(LCD_D6_PIN, OUTPUT);
-    pinMode(LCD_D7_PIN, OUTPUT);
-
-    // 按键引脚 (上拉模式)
     pinMode(BUTTON_CHOOSE_PIN, INPUT_PULLUP);
     pinMode(BUTTON_ADD_PIN, INPUT_PULLUP);
     pinMode(BUTTON_MINUS_PIN, INPUT_PULLUP);
-
-    // 蜂鸣器引脚
     pinMode(BUZZER_TONE_PIN, OUTPUT);
 
-    // 初始化LCD
     lcd.begin(16, 2);
     lcd.clear();
+    u8g2.begin();
 
-    // 初始化DS1302
     rtc.writeProtect(false);
     rtc.halt(false);
-
-    // 检查RTC是否有效
     Time t = rtc.getTime();
     if (t.mon < 1 || t.mon > 12 || t.date < 1 || t.date > 31) {
         rtc.setTime(12, 0, 0);
-        rtc.setDate(1, 1, 2025);
+        rtc.setDate(1, 1, 2026);
     }
 
-    // 初始化温度
+    loadConfig();
+    readTime();
+    stats.day = nowTime.day;
     int initADC = analogRead(TEMP_SENSOR_PIN);
-    state.temperatureFiltered = (500.0 * initADC) / 1023.0;
-    state.kalmanX = state.temperatureFiltered;
-    state.kalmanP = 1.0;
-
-    hourlyChimeLastHour = 25;
-
-#ifdef USE_OLED_CLOCK
-    initOLED();
-#endif
+    temperatureFiltered = (500.0f * initADC) / 1023.0f;
+    kalmanX = temperatureFiltered;
+    kalmanP = 1.0f;
 
     lcd.setCursor(0, 0);
-    lcd.print("Digital Clock");
+    lcd.print(F("Fancy Clock"));
     lcd.setCursor(0, 1);
-    lcd.print("System Ready!");
-    delay(1500);
+    lcd.print(F("Ready"));
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        drawCentered("Fancy Clock", 30);
+    } while (u8g2.nextPage());
+    delay(1000);
     lcd.clear();
 }
 
-// ==================== 主循环 ====================
 void loop() {
-    unsigned long now = millis();
+    readButtons();
+    readTime();
+    readTemperature();
+    resetDailyIfNeeded();
+    handleAlarmScheduler();
+    checkHourlyChime();
+    checkTemperatureAlarm();
 
-    switch (currentMode) {
-        case SystemMode::NORMAL:
-            readTime();
-            readTemperature();
-            displayLCDNormal();
-
-            checkHourlyChime();
-            checkAlarmTrigger();
-            checkTemperatureAlarm();
-
-            // 按键处理
-            if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
-                enterTimeSetting();
-            } else if (checkLongPress(BUTTON_ADD_PIN, btnAddLongPressed, btnAddStartTime, BUTTON_DEBOUNCE_DELAY * BUTTON_LONGTIME_MULTIPLE)) {
-                enterStopwatch();
-            } else if (checkLongPress(BUTTON_MINUS_PIN, btnMinusLongPressed, btnMinusStartTime, BUTTON_DEBOUNCE_DELAY * BUTTON_LONGTIME_MULTIPLE)) {
-                enterCountdownSet();
-            } else if (checkMultiPress(BUTTON_ADD_PIN, BUTTON_MINUS_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-                enterAlarmSetting();
-            }
-            break;
-
-        case SystemMode::SET_TIME:
-            handleTimeSetting();
-            break;
-
-        case SystemMode::SET_ALARM:
-            handleAlarmSetting();
-            break;
-
-        case SystemMode::STOPWATCH:
-            handleStopwatch();
-            break;
-
-        case SystemMode::COUNTDOWN_SET:
-            handleCountdownSet();
-            break;
-
-        case SystemMode::COUNTDOWN_RUNNING:
-            handleCountdownRunning();
-            break;
-
-        case SystemMode::TEMP_DISPLAY:
-            // 温度显示模式
-            break;
+    switch (mode) {
+        case MODE_NORMAL: handleNormal(); break;
+        case MODE_MENU: handleMenu(); break;
+        case MODE_SET_TIME: handleSetTime(); break;
+        case MODE_SET_ALARM: handleSetAlarm(); break;
+        case MODE_ALARM_RINGING: handleAlarmRinging(); break;
+        case MODE_STOPWATCH: handleStopwatch(); break;
+        case MODE_COUNTDOWN_SET: handleCountdownSet(); break;
+        case MODE_COUNTDOWN_RUN: handleCountdownRun(); break;
+        case MODE_POMODORO: handlePomodoro(); break;
+        case MODE_HABITS: handleHabits(); break;
+        case MODE_GAME: handleGame(); break;
+        case MODE_SPECIAL_DAY: handleSpecialDay(); break;
+        case MODE_DAILY_SUMMARY: handleDailySummary(); break;
     }
 
-    // 处理闹钟
-    if (alarmActive) {
-        handleActiveAlarm();
-    }
-
-    // OLED时钟显示 (每秒更新)
-#ifdef USE_OLED_CLOCK
-    static unsigned long lastOLEDUpdate = 0;
-    if (now - lastOLEDUpdate >= 1000 && currentMode == SystemMode::NORMAL) {
-        lastOLEDUpdate = now;
-        displayOLEDClock(state.currentTime.hour, state.currentTime.minute, state.currentTime.second);
-    }
-#endif
-
-    delay(50);
+    updateMelody();
+    clearButtonEvents();
+    delay(20);
 }
 
-// ==================== 时间读取 ====================
 void readTime() {
     Time t = rtc.getTime();
-    state.currentTime.year = t.year;
-    state.currentTime.month = t.mon;
-    state.currentTime.day = t.date;
-    state.currentTime.hour = t.hour;
-    state.currentTime.minute = t.min;
-    state.currentTime.second = t.sec;
-    calculateDayOfWeek(state.currentTime);
+    nowTime.year = t.year;
+    nowTime.month = t.mon;
+    nowTime.day = t.date;
+    nowTime.hour = t.hour;
+    nowTime.minute = t.min;
+    nowTime.second = t.sec;
+    calculateDayOfWeek(nowTime);
 }
 
-// ==================== 温度读取 ====================
 void readTemperature() {
+    static unsigned long lastRead = 0;
+    if (millis() - lastRead < 500) return;
+    lastRead = millis();
     int adcValue = analogRead(TEMP_SENSOR_PIN);
-    float rawTemp = (500.0 * adcValue) / 1023.0;
-
-#ifdef USE_KALMAN_FILTER
-    state.temperatureFiltered = kalmanFilter(rawTemp);
-#else
-    state.temperatureFiltered = rawTemp;
-#endif
+    float rawTemp = (500.0f * adcValue) / 1023.0f;
+    temperatureFiltered = kalmanFilter(rawTemp);
 }
 
-// ==================== 卡尔曼滤波 ====================
-#ifdef USE_KALMAN_FILTER
 float kalmanFilter(float measurement) {
-    float Q = 0.001;  // 过程噪声
-    float R = 0.09;   // 测量噪声
-
-    float P_minus = state.kalmanP + Q;
-    float K = P_minus / (P_minus + R);
-    state.kalmanX = state.kalmanX + K * (measurement - state.kalmanX);
-    state.kalmanP = (1 - K) * P_minus;
-    return state.kalmanX;
+    const float q = 0.001f;
+    const float r = 0.09f;
+    float pMinus = kalmanP + q;
+    float k = pMinus / (pMinus + r);
+    kalmanX = kalmanX + k * (measurement - kalmanX);
+    kalmanP = (1.0f - k) * pMinus;
+    return kalmanX;
 }
-#endif
 
-// ==================== 星期计算 ====================
 void calculateDayOfWeek(DateTime& dt) {
-    int d = dt.day, m = dt.month, y = dt.year;
-    if (m <= 2) { m += 12; y--; }
-    dt.dayOfWeek = (d + 2*m + 3*(m+1)/5 + y + y/4 - y/100 + y/400) % 7 + 1;
-}
-
-String getWeekdayString(int dow) {
-    switch (dow) {
-        case 1: return "Mon"; case 2: return "Tue"; case 3: return "Wed";
-        case 4: return "Thu"; case 5: return "Fri"; case 6: return "Sat"; case 7: return "Sun";
-        default: return "Err";
+    int d = dt.day;
+    int m = dt.month;
+    int y = dt.year;
+    if (m <= 2) {
+        m += 12;
+        y--;
     }
+    dt.dayOfWeek = (d + 2 * m + 3 * (m + 1) / 5 + y + y / 4 - y / 100 + y / 400) % 7 + 1;
 }
 
-int daysInMonth(int year, int month) {
-    if (month == 2) return ((year%4==0 && year%100!=0) || (year%400==0)) ? 29 : 28;
-    if (month==4 || month==6 || month==9 || month==11) return 30;
+byte daysInMonth(int year, byte month) {
+    if (month == 2) return ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) ? 29 : 28;
+    if (month == 4 || month == 6 || month == 9 || month == 11) return 30;
     return 31;
 }
 
-// ==================== LCD显示函数 ====================
-void formatNum(int col, int row, int num, int digits) {
-    lcd.setCursor(col, row);
-    char buf[12];
-    itoa(num, buf, 10);
-    int len = strlen(buf);
-    for (int i = 0; i < digits - len; i++) lcd.print('0');
-    lcd.print(buf);
+void weekdayToBuffer(byte dow, char* out) {
+    byte idx = (dow < 1 || dow > 7) ? 0 : (dow - 1) * 3;
+    for (byte i = 0; i < 3; i++) out[i] = pgm_read_byte(weekdayNames + idx + i);
+    out[3] = '\0';
 }
 
-void displayLCDNormal() {
-    unsigned long now = millis();
+void lcdPrintPadded(const char* text) {
+    byte count = 0;
+    while (*text && count < 16) {
+        lcd.print(*text++);
+        count++;
+    }
+    while (count++ < 16) lcd.print(' ');
+}
 
-    if (state.currentTime.second != state.lastSecondDisplayed || now - state.lastDisplayUpdate > 1000) {
-        state.lastDisplayUpdate = now;
-        state.lastSecondDisplayed = state.currentTime.second;
+void print2(byte value) {
+    if (value < 10) lcd.print('0');
+    lcd.print(value);
+}
 
-        // 第一行: 日期和星期
-        formatNum(0, 0, state.currentTime.year, 4); lcd.print("-");
-        formatNum(5, 0, state.currentTime.month, 2); lcd.print("-");
-        formatNum(8, 0, state.currentTime.day, 2);
-        lcd.setCursor(11, 0);
-        lcd.print(getWeekdayString(state.currentTime.dayOfWeek));
+void print4(int value) {
+    if (value < 1000) lcd.print('0');
+    if (value < 100) lcd.print('0');
+    if (value < 10) lcd.print('0');
+    lcd.print(value);
+}
 
-        // 第二行: 时间和温度
-        formatNum(0, 1, state.currentTime.hour, 2); lcd.print(":");
-        formatNum(3, 1, state.currentTime.minute, 2); lcd.print(":");
-        formatNum(6, 1, state.currentTime.second, 2);
-        lcd.print(" ");
-        lcd.print(state.temperatureFiltered, 1);
-        lcd.print((char)223); lcd.print("C");
+void formatDuration(unsigned long seconds, char* out) {
+    byte h = seconds / 3600UL;
+    byte m = (seconds % 3600UL) / 60UL;
+    byte s = seconds % 60UL;
+    snprintf(out, 10, "%02u:%02u:%02u", h, m, s);
+}
+
+void loadConfig() {
+    EEPROM.get(0, cfg);
+    if (cfg.magic == EEPROM_MAGIC && cfg.version == EEPROM_VERSION) return;
+
+    cfg.magic = EEPROM_MAGIC;
+    cfg.version = EEPROM_VERSION;
+    cfg.alarms[0] = {1, 7, 30, 0b00011111, 0};
+    cfg.alarms[1] = {0, 12, 30, 0b11111111, 1};
+    cfg.alarms[2] = {0, 21, 30, 0b11111111, 2};
+    cfg.birthdayMonth = DEFAULT_BIRTHDAY_MONTH;
+    cfg.birthdayDay = DEFAULT_BIRTHDAY_DAY;
+    cfg.tempThreshold = DEFAULT_ALARM_TEMP;
+    saveConfig();
+}
+
+void saveConfig() {
+    EEPROM.put(0, cfg);
+}
+
+void resetDailyIfNeeded() {
+    if (stats.day == nowTime.day) return;
+    stats.day = nowTime.day;
+    stats.focusSessions = 0;
+    stats.focusMinutes = 0;
+    stats.snoozeCount = 0;
+    stats.quickStops = 0;
+    stats.gamesPlayed = 0;
+    stats.habitMask = 0;
+    lastSummaryDay = 0;
+    lastSpecialDay = 0;
+    for (byte i = 0; i < MAX_ALARMS; i++) lastAlarmMinute[i] = -1;
+}
+
+void readButtons() {
+    buttons = {false, false, false, false, false, false, false};
+    const byte pins[3] = {BUTTON_CHOOSE_PIN, BUTTON_ADD_PIN, BUTTON_MINUS_PIN};
+    bool* pressEvents[3] = {&buttons.choosePress, &buttons.addPress, &buttons.minusPress};
+    bool* longEvents[3] = {&buttons.chooseLong, &buttons.addLong, &buttons.minusLong};
+    unsigned long ms = millis();
+
+    for (byte i = 0; i < 3; i++) {
+        bool raw = digitalRead(pins[i]);
+        if (raw != rawPrev[i]) {
+            rawPrev[i] = raw;
+            lastDebounce[i] = ms;
+        }
+        if (ms - lastDebounce[i] > BUTTON_DEBOUNCE_DELAY && raw != stableState[i]) {
+            stableState[i] = raw;
+            if (stableState[i] == LOW) {
+                pressStart[i] = ms;
+                longFired[i] = false;
+                *pressEvents[i] = true;
+            }
+        }
+        if (stableState[i] == LOW && !longFired[i] && ms - pressStart[i] > BUTTON_LONG_PRESS_MS) {
+            longFired[i] = true;
+            *longEvents[i] = true;
+        }
     }
 
-    // 闹钟提示
-    if (alarmActive) {
+    if (stableState[1] == LOW && stableState[2] == LOW && ms - lastComboTime > BUTTON_COMBO_DELAY) {
+        buttons.addMinusCombo = true;
+        lastComboTime = ms;
+    }
+}
+
+void clearButtonEvents() {
+    buttons = {false, false, false, false, false, false, false};
+}
+
+void enterMode(SystemMode next) {
+    mode = next;
+    settingStep = 0;
+    lastLCDUpdate = 0;
+    lcd.clear();
+}
+
+void exitToNormal() {
+    stopMelody();
+    mode = MODE_NORMAL;
+    lastSecondDisplayed = -1;
+    lastLCDUpdate = 0;
+    lcd.clear();
+}
+
+void handleNormal() {
+    if (buttons.choosePress) {
+        enterMode(MODE_MENU);
+        return;
+    }
+    if (buttons.addLong) {
+        stopwatchRunning = false;
+        stopwatchElapsed = 0;
+        lapCount = 0;
+        enterMode(MODE_STOPWATCH);
+        return;
+    }
+    if (buttons.minusLong) {
+        countdownH = countdownM = countdownS = 0;
+        enterMode(MODE_COUNTDOWN_SET);
+        return;
+    }
+
+    checkSpecialDay();
+    checkDailySummary();
+
+    if (nowTime.second != lastSecondDisplayed || millis() - lastLCDUpdate > 1000) {
+        lastLCDUpdate = millis();
+        lastSecondDisplayed = nowTime.second;
+        char wd[4];
+        weekdayToBuffer(nowTime.dayOfWeek, wd);
+
         lcd.setCursor(0, 0);
-        lcd.print("ALARM! Press Any");
+        print4(nowTime.year); lcd.print('-'); print2(nowTime.month); lcd.print('-'); print2(nowTime.day);
+        lcd.print(' '); lcd.print(wd);
         lcd.setCursor(0, 1);
-        lcd.print("Key to Stop    ");
+        print2(nowTime.hour); lcd.print(':'); print2(nowTime.minute); lcd.print(':'); print2(nowTime.second);
+        lcd.print(' ');
+        lcd.print(temperatureFiltered, 1);
+        lcd.print((char)223);
+        lcd.print('C');
+        lcd.print("  ");
+    }
+
+    if (millis() - lastOLEDUpdate > 1000) {
+        lastOLEDUpdate = millis();
+        drawOLEDClock();
     }
 }
 
-void displayLCDSetTime() {
-    lcd.clear();
+void showMenu() {
+    char label[13];
+    strcpy_P(label, menuText[menuIndex]);
     lcd.setCursor(0, 0);
-    if (settingStep == 5) lcd.print(">"); else lcd.print(" ");
-    formatNum(1, 0, tempDateTime.year, 4);
-    lcd.print("-");
-    if (settingStep == 4) lcd.print(">"); else lcd.print(" ");
-    formatNum(6, 0, tempDateTime.month, 2);
-    lcd.print("-");
-    if (settingStep == 3) lcd.print(">"); else lcd.print(" ");
-    formatNum(9, 0, tempDateTime.day, 2);
-
-    lcd.setCursor(13, 0); lcd.print("Set");
-
+    lcd.print(F("Menu "));
+    lcd.print((byte)menuIndex + 1);
+    lcd.print('/');
+    lcd.print((byte)MENU_COUNT);
+    lcd.print("        ");
     lcd.setCursor(0, 1);
-    if (settingStep == 0) lcd.print(">"); else lcd.print(" ");
-    formatNum(1, 1, tempDateTime.hour, 2); lcd.print(":");
-    if (settingStep == 1) lcd.print(">"); else lcd.print(" ");
-    formatNum(5, 1, tempDateTime.minute, 2); lcd.print(":");
-    if (settingStep == 2) lcd.print(">"); else lcd.print(" ");
-    formatNum(9, 1, tempDateTime.second, 2);
-    lcd.print(" ");
-    lcd.print(getWeekdayString(tempDateTime.dayOfWeek));
-}
+    lcdPrintPadded(label);
 
-void displayLCDStopwatch(unsigned long elapsed) {
-    unsigned long totalSec = elapsed / 1000;
-    unsigned long hours = totalSec / 3600;
-    unsigned long minutes = (totalSec % 3600) / 60;
-    unsigned long seconds = totalSec % 60;
-    unsigned long tenths = (elapsed % 1000) / 10;
-
-    lcd.setCursor(0, 0);
-    if (stopwatchRunning) lcd.print("Stopwatch: RUN  ");
-    else if (elapsed > 0) lcd.print("Stopwatch: PAUSE");
-    else lcd.print("Stopwatch: READY");
-
-    lcd.setCursor(0, 1);
-    if (hours > 0) {
-        formatNum(0, 1, hours, 2); lcd.print(":");
-        formatNum(3, 1, minutes, 2); lcd.print(":");
-        formatNum(6, 1, seconds, 2);
-    } else {
-        formatNum(0, 1, minutes, 2); lcd.print(":");
-        formatNum(3, 1, seconds, 2); lcd.print(".");
-        formatNum(6, 1, tenths, 2);
-    }
-}
-
-void displayLCDCountdown(unsigned long remaining, bool isBeeping) {
-    unsigned long hours = remaining / 3600;
-    unsigned long minutes = (remaining % 3600) / 60;
-    unsigned long seconds = remaining % 60;
-
-    lcd.setCursor(0, 0);
-    if (isBeeping) lcd.print("Countdown: END! ");
-    else if (countdownRunning) lcd.print("Countdown: RUN  ");
-    else lcd.print("Countdown: PAUSE");
-
-    lcd.setCursor(0, 1);
-    formatNum(0, 1, hours, 2); lcd.print("H ");
-    formatNum(4, 1, minutes, 2); lcd.print("M ");
-    formatNum(8, 1, seconds, 2); lcd.print("S");
-}
-
-void displayLCDSetAlarm() {
-    lcd.clear();
-    lcd.setCursor(0, 0); lcd.print("Set Alarm:");
-
-    lcd.setCursor(0, 1);
-    if (settingStep == 0) lcd.print(">"); else lcd.print(" ");
-    formatNum(1, 1, alarmHour, 2); lcd.print(":");
-    if (settingStep == 1) lcd.print(">"); else lcd.print(" ");
-    formatNum(5, 1, alarmMinute, 2);
-
-    lcd.setCursor(10, 1);
-    if (settingStep == 2) lcd.print(">"); else lcd.print(" ");
-    lcd.print(alarmTempThreshold, 0); lcd.print((char)223); lcd.print("C");
-}
-
-// ==================== OLED时钟显示 ====================
-#ifdef USE_OLED_CLOCK
-void initOLED() {
-    u8g2.begin();
-    u8g2.setDrawColor(1);
-    // 清除屏幕
-    u8g2.firstPage();
-    do {} while (u8g2.nextPage());
-}
-
-void drawClockFace() {
-    // 画外圈
-    u8g2.drawCircle(OLED_CENTER_X, OLED_CENTER_Y, OLED_RADIUS);
-    u8g2.drawCircle(OLED_CENTER_X, OLED_CENTER_Y, OLED_RADIUS - 1);
-
-    // 画刻度和数字
-    u8g2.setFont(u8g2_font_u8glib_4_tf);
-
-    for (int i = 1; i <= 12; i++) {
-        float angle = (i * 30.0 - 90.0) * DEG_TO_RAD;
-        int x1 = OLED_CENTER_X + (OLED_RADIUS - 3) * cos(angle);
-        int y1 = OLED_CENTER_Y + (OLED_RADIUS - 3) * sin(angle);
-        int x2 = OLED_CENTER_X + (OLED_RADIUS - 1) * cos(angle);
-        int y2 = OLED_CENTER_Y + (OLED_RADIUS - 1) * sin(angle);
-        u8g2.drawLine(x1, y1, x2, y2);
-
-        char buf[4];
-        sprintf(buf, "%d", i);
-        int numX = OLED_CENTER_X + (OLED_RADIUS - 10) * cos(angle) - u8g2.getStrWidth(buf)/2;
-        int numY = OLED_CENTER_Y + (OLED_RADIUS - 10) * sin(angle) + 3;
-        u8g2.drawStr(numX, numY, buf);
-    }
-
-    // 中心点
-    u8g2.drawDisc(OLED_CENTER_X, OLED_CENTER_Y, 2);
-}
-
-void drawClockHands(int h, int m, int s) {
-    h = h % 12;
-    if (h == 0) h = 12;
-
-    // 秒针 (红色)
-    float secAngle = (s * 6.0 - 90.0) * DEG_TO_RAD;
-    int secX = OLED_CENTER_X + SECOND_HAND_LEN * cos(secAngle);
-    int secY = OLED_CENTER_Y + SECOND_HAND_LEN * sin(secAngle);
-    u8g2.drawLine(OLED_CENTER_X, OLED_CENTER_Y, secX, secY);
-
-    // 分针
-    float minAngle = ((m + s/60.0) * 6.0 - 90.0) * DEG_TO_RAD;
-    int minX = OLED_CENTER_X + MINUTE_HAND_LEN * cos(minAngle);
-    int minY = OLED_CENTER_Y + MINUTE_HAND_LEN * sin(minAngle);
-    u8g2.drawLine(OLED_CENTER_X, OLED_CENTER_Y, minX, minY);
-
-    // 时针
-    float hourAngle = ((h + m/60.0) * 30.0 - 90.0) * DEG_TO_RAD;
-    int hourX = OLED_CENTER_X + HOUR_HAND_LEN * cos(hourAngle);
-    int hourY = OLED_CENTER_Y + HOUR_HAND_LEN * sin(hourAngle);
-    u8g2.drawLine(OLED_CENTER_X, OLED_CENTER_Y, hourX, hourY);
-}
-
-void displayOLEDClock(int h, int m, int s) {
     u8g2.firstPage();
     do {
-        drawClockFace();
-        drawClockHands(h, m, s);
+        u8g2.setFont(u8g2_font_6x12_tf);
+        u8g2.drawStr(0, 12, "Menu");
+        u8g2.drawFrame(0, 18, 128, 10);
+        u8g2.drawBox(1, 19, ((byte)menuIndex + 1) * 126 / MENU_COUNT, 8);
+        drawCentered(label, 48);
     } while (u8g2.nextPage());
 }
-#endif
 
-// ==================== 模式切换函数 ====================
-void enterTimeSetting() {
-    currentMode = SystemMode::SET_TIME;
-    settingStep = 0;
-    tempDateTime = state.currentTime;
-    settingEntryTime = millis();
-    lcd.clear();
-    displayLCDSetTime();
-}
-
-void enterAlarmSetting() {
-    currentMode = SystemMode::SET_ALARM;
-    settingStep = 0;
-    settingEntryTime = millis();
-    lcd.clear();
-    displayLCDSetAlarm();
-}
-
-void enterStopwatch() {
-    currentMode = SystemMode::STOPWATCH;
-    stopwatchRunning = false;
-    stopwatchStartTime = 0;
-    stopwatchPausedTime = 0;
-    settingEntryTime = millis();
-    lcd.clear();
-    displayLCDStopwatch(0);
-}
-
-void enterCountdownSet() {
-    currentMode = SystemMode::COUNTDOWN_SET;
-    countdownHours = 0; countdownMinutes = 0; countdownSeconds = 0;
-    countdownRunning = false; countdownBeeping = false;
-    settingEntryTime = millis();
-    lcd.clear();
-}
-
-void exitSettings(bool save) {
-    if (save && currentMode == SystemMode::SET_TIME) {
-        rtc.setTime(tempDateTime.hour, tempDateTime.minute, tempDateTime.second);
-        rtc.setDate(tempDateTime.day, tempDateTime.month, tempDateTime.year);
+void handleMenu() {
+    if (buttons.addPress) {
+        menuIndex = (MenuItem)((menuIndex + 1) % MENU_COUNT);
+        showMenu();
+    } else if (buttons.minusPress) {
+        menuIndex = (MenuItem)((menuIndex + MENU_COUNT - 1) % MENU_COUNT);
+        showMenu();
+    } else if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
+    } else if (buttons.choosePress) {
+        switch (menuIndex) {
+            case MENU_SET_TIME:
+                editTime = nowTime;
+                enterMode(MODE_SET_TIME);
+                break;
+            case MENU_ALARMS:
+                editingAlarm = 0;
+                enterMode(MODE_SET_ALARM);
+                break;
+            case MENU_POMODORO:
+                pomoState = POMO_IDLE;
+                pomoRemaining = POMODORO_FOCUS_MIN * 60UL;
+                enterMode(MODE_POMODORO);
+                break;
+            case MENU_HABITS:
+                enterMode(MODE_HABITS);
+                break;
+            case MENU_STOPWATCH:
+                stopwatchRunning = false;
+                stopwatchElapsed = 0;
+                lapCount = 0;
+                enterMode(MODE_STOPWATCH);
+                break;
+            case MENU_COUNTDOWN:
+                countdownH = countdownM = countdownS = 0;
+                enterMode(MODE_COUNTDOWN_SET);
+                break;
+            case MENU_GAME:
+                resetGame();
+                enterMode(MODE_GAME);
+                break;
+            case MENU_SUMMARY:
+                showDailySummary(false);
+                break;
+            default:
+                menuIndex = MENU_SET_TIME;
+                showMenu();
+                break;
+        }
+    } else if (lastLCDUpdate == 0) {
+        lastLCDUpdate = millis();
+        showMenu();
     }
-    currentMode = SystemMode::NORMAL;
-    alarmActive = false;
-    noTone(BUZZER_TONE_PIN);
-    lcd.clear();
 }
 
-// ==================== 闹钟与报时 ====================
-void checkHourlyChime() {
-#ifdef USE_HOURLY_CHIME
-    if (state.currentTime.minute == 0 && state.currentTime.second == 0) {
-        if (state.currentTime.hour != (int)hourlyChimeLastHour) {
-            tone(BUZZER_TONE_PIN, HOURLY_CHIME_FREQ, HOURLY_CHIME_DURATION);
-            hourlyChimeLastHour = state.currentTime.hour;
+void handleSetTime() {
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
+        return;
+    }
+    if (buttons.choosePress) {
+        settingStep++;
+        if (settingStep > 5) {
+            rtc.setTime(editTime.hour, editTime.minute, editTime.second);
+            rtc.setDate(editTime.day, editTime.month, editTime.year);
+            lcd.clear();
+            lcd.print(F("Time Saved"));
+            delay(500);
+            exitToNormal();
+            return;
         }
     }
-#endif
-}
 
-void checkAlarmTrigger() {
-    if (state.currentTime.hour == alarmHour &&
-        state.currentTime.minute == alarmMinute &&
-        state.currentTime.second == 0) {
-        alarmActive = true;
-        alarmStartTime = millis();
+    int delta = buttons.addPress ? 1 : (buttons.minusPress ? -1 : 0);
+    if (delta != 0) {
+        switch (settingStep) {
+            case 0: editTime.hour = (editTime.hour + 24 + delta) % 24; break;
+            case 1: editTime.minute = (editTime.minute + 60 + delta) % 60; break;
+            case 2: editTime.second = (editTime.second + 60 + delta) % 60; break;
+            case 3:
+                editTime.day += delta;
+                if (editTime.day < 1) editTime.day = daysInMonth(editTime.year, editTime.month);
+                if (editTime.day > daysInMonth(editTime.year, editTime.month)) editTime.day = 1;
+                break;
+            case 4:
+                editTime.month += delta;
+                if (editTime.month < 1) editTime.month = 12;
+                if (editTime.month > 12) editTime.month = 1;
+                if (editTime.day > daysInMonth(editTime.year, editTime.month)) editTime.day = daysInMonth(editTime.year, editTime.month);
+                break;
+            case 5: editTime.year += delta; break;
+        }
+        calculateDayOfWeek(editTime);
     }
-}
 
-void handleActiveAlarm() {
-    unsigned long now = millis();
-
-#ifdef USE_MUSIC
-    // 播放音乐模式
     lcd.setCursor(0, 0);
-    lcd.print("ALARM!        ");
-    playMusic();
-    alarmActive = false;
-#else
-    if (now - alarmStartTime > ALARM_DURATION) {
-        alarmActive = false;
-        noTone(BUZZER_TONE_PIN);
+    lcd.print(settingStep == 5 ? '>' : ' '); print4(editTime.year); lcd.print('-');
+    lcd.print(settingStep == 4 ? '>' : ' '); print2(editTime.month); lcd.print('-');
+    lcd.print(settingStep == 3 ? '>' : ' '); print2(editTime.day); lcd.print(" ");
+    lcd.setCursor(0, 1);
+    lcd.print(settingStep == 0 ? '>' : ' '); print2(editTime.hour); lcd.print(':');
+    lcd.print(settingStep == 1 ? '>' : ' '); print2(editTime.minute); lcd.print(':');
+    lcd.print(settingStep == 2 ? '>' : ' '); print2(editTime.second); lcd.print("      ");
+}
+
+void handleSetAlarm() {
+    AlarmConfig& a = cfg.alarms[editingAlarm];
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        saveConfig();
+        exitToNormal();
         return;
     }
-
-    // 停止按钮
-    if (digitalRead(BUTTON_CHOOSE_PIN)==LOW || digitalRead(BUTTON_ADD_PIN)==LOW || digitalRead(BUTTON_MINUS_PIN)==LOW) {
-        alarmActive = false;
-        noTone(BUZZER_TONE_PIN);
-        delay(BUTTON_DEBOUNCE_DELAY);
-        return;
-    }
-
-    // 间歇蜂鸣
-    static unsigned long lastBeep = 0;
-    unsigned long interval = 500;
-    if (now - lastBeep > interval) {
-        lastBeep = now;
-        if ((now - alarmStartTime) / interval % 2 == 0) {
-            tone(BUZZER_TONE_PIN, ALARM_SOUND_FREQ, interval - 50);
-        } else {
-            noTone(BUZZER_TONE_PIN);
+    if (buttons.choosePress) {
+        settingStep++;
+        if (settingStep > 11) {
+            saveConfig();
+            lcd.clear();
+            lcd.print(F("Alarm Saved"));
+            delay(500);
+            exitToNormal();
+            return;
         }
     }
-#endif
+
+    int delta = buttons.addPress ? 1 : (buttons.minusPress ? -1 : 0);
+    if (delta != 0) {
+        if (settingStep == 0) {
+            editingAlarm = (editingAlarm + MAX_ALARMS + delta) % MAX_ALARMS;
+        } else if (settingStep == 1) {
+            a.enabled = !a.enabled;
+        } else if (settingStep == 2) {
+            a.hour = (a.hour + 24 + delta) % 24;
+        } else if (settingStep == 3) {
+            a.minute = (a.minute + 60 + delta) % 60;
+        } else if (settingStep >= 4 && settingStep <= 10) {
+            byte bit = settingStep - 4;
+            a.weekdaysMask ^= (1 << bit);
+        } else if (settingStep == 11) {
+            a.melody = (a.melody + MELODY_COUNT + delta) % MELODY_COUNT;
+        }
+    }
+
+    char wd[4];
+    lcd.setCursor(0, 0);
+    lcd.print(settingStep == 0 ? '>' : ' ');
+    lcd.print(F("A")); lcd.print(editingAlarm + 1);
+    lcd.print(a.enabled ? F(" ON ") : F(" OFF"));
+    lcd.print(settingStep == 2 ? '>' : ' '); print2(a.hour); lcd.print(':');
+    lcd.print(settingStep == 3 ? '>' : ' '); print2(a.minute);
+    lcd.print("  ");
+
+    lcd.setCursor(0, 1);
+    if (settingStep >= 4 && settingStep <= 10) {
+        byte dow = settingStep - 3;
+        weekdayToBuffer(dow, wd);
+        lcd.print('>'); lcd.print(wd); lcd.print(' ');
+        lcd.print((a.weekdaysMask & (1 << (dow - 1))) ? F("YES ") : F("NO  "));
+        lcd.print(F("Mel")); lcd.print(a.melody + 1); lcd.print("   ");
+    } else {
+        lcd.print(settingStep == 11 ? '>' : ' ');
+        lcd.print(F("Melody "));
+        lcd.print(a.melody + 1);
+        lcd.print(F(" Days "));
+        byte dayCount = 0;
+        for (byte i = 0; i < 7; i++) if (a.weekdaysMask & (1 << i)) dayCount++;
+        lcd.print(dayCount);
+        lcd.print(" ");
+    }
+}
+
+void handleAlarmScheduler() {
+    if (mode == MODE_ALARM_RINGING) return;
+
+    if (alarmSnoozing && millis() >= snoozeUntil) {
+        alarmSnoozing = false;
+        enterAlarm(activeAlarm);
+        return;
+    }
+
+    for (byte i = 0; i < MAX_ALARMS; i++) {
+        AlarmConfig& a = cfg.alarms[i];
+        if (!a.enabled) continue;
+        if (!(a.weekdaysMask & (1 << (nowTime.dayOfWeek - 1)))) continue;
+        int minuteOfDay = nowTime.hour * 60 + nowTime.minute;
+        if (a.hour == nowTime.hour && a.minute == nowTime.minute && nowTime.second == 0 && lastAlarmMinute[i] != minuteOfDay) {
+            lastAlarmMinute[i] = minuteOfDay;
+            activeAlarm = i;
+            ringAttempt = 1;
+            enterAlarm(i);
+            return;
+        }
+    }
+}
+
+void checkHourlyChime() {
+    if (mode == MODE_ALARM_RINGING || melodyPlaying) return;
+    if (nowTime.minute == 0 && nowTime.second == 0 && lastChimeHour != nowTime.hour) {
+        lastChimeHour = nowTime.hour;
+        tone(BUZZER_TONE_PIN, HOURLY_CHIME_FREQ, HOURLY_CHIME_DURATION);
+    }
 }
 
 void checkTemperatureAlarm() {
-#ifdef USE_TEMP_ALARM
-    if (alarmActive) return;
-
-    if (state.temperatureFiltered >= alarmTempThreshold) {
-        unsigned long now = millis();
-        if (now - tempAlarmLastTime > TEMP_ALARM_DURATION * 2) {
-            tone(BUZZER_TONE_PIN, ALARM_SOUND_FREQ, TEMP_ALARM_DURATION);
-            tempAlarmLastTime = now;
-        }
+    if (mode == MODE_ALARM_RINGING || melodyPlaying) return;
+    unsigned long ms = millis();
+    if (temperatureFiltered >= cfg.tempThreshold && ms - lastTempAlarm > TEMP_ALARM_DURATION * 4UL) {
+        lastTempAlarm = ms;
+        tone(BUZZER_TONE_PIN, ALARM_SOUND_FREQ, TEMP_ALARM_DURATION);
     }
-#endif
 }
 
-// ==================== 各模式处理函数 ====================
-void handleTimeSetting() {
-    if (millis() - settingEntryTime > 30000) {
-        lcd.clear(); lcd.print("Timeout!");
-        delay(1000);
-        exitSettings(false);
-        return;
-    }
-
-    if (checkMultiPress(BUTTON_ADD_PIN, BUTTON_MINUS_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        lcd.clear(); lcd.print("Quit!");
-        delay(500);
-        exitSettings(false);
-        return;
-    }
-
-    if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        settingStep++;
-        if (settingStep > 5) {
-            exitSettings(true);
-            return;
-        }
-    }
-
-    if (checkButtonHold(BUTTON_ADD_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: tempDateTime.hour = (tempDateTime.hour + 1) % 24; break;
-            case 1: tempDateTime.minute = (tempDateTime.minute + 1) % 60; break;
-            case 2: tempDateTime.second = (tempDateTime.second + 1) % 60; break;
-            case 3:
-                tempDateTime.day++;
-                if (tempDateTime.day > daysInMonth(tempDateTime.year, tempDateTime.month)) tempDateTime.day = 1;
-                break;
-            case 4:
-                tempDateTime.month++;
-                if (tempDateTime.month > 12) tempDateTime.month = 1;
-                break;
-            case 5: tempDateTime.year++; break;
-        }
-        calculateDayOfWeek(tempDateTime);
-    }
-
-    if (checkButtonHold(BUTTON_MINUS_PIN, btnMinusTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: tempDateTime.hour = (tempDateTime.hour + 23) % 24; break;
-            case 1: tempDateTime.minute = (tempDateTime.minute + 59) % 60; break;
-            case 2: tempDateTime.second = (tempDateTime.second + 59) % 60; break;
-            case 3:
-                tempDateTime.day--;
-                if (tempDateTime.day < 1) tempDateTime.day = daysInMonth(tempDateTime.year, tempDateTime.month);
-                break;
-            case 4:
-                tempDateTime.month--;
-                if (tempDateTime.month < 1) tempDateTime.month = 12;
-                break;
-            case 5: tempDateTime.year--; break;
-        }
-        calculateDayOfWeek(tempDateTime);
-    }
-
-    displayLCDSetTime();
+void enterAlarm(byte alarmIndex) {
+    activeAlarm = alarmIndex;
+    mode = MODE_ALARM_RINGING;
+    alarmRingStart = millis();
+    melodyIndex = cfg.alarms[alarmIndex].melody;
+    startMelody(melodyIndex);
+    lcd.clear();
 }
 
-void handleAlarmSetting() {
-    if (millis() - settingEntryTime > 30000) {
-        exitSettings(false);
+void handleAlarmRinging() {
+    unsigned long ms = millis();
+    lcd.setCursor(0, 0);
+    lcd.print(F("Alarm "));
+    lcd.print(activeAlarm + 1);
+    lcd.print(F(" Ring "));
+    lcd.print(ringAttempt);
+    lcd.print('/'); lcd.print(MAX_SNOOZE_COUNT);
+    lcd.print(" ");
+    lcd.setCursor(0, 1);
+    lcd.print(F("CH=Stop ADD=Zz"));
+
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        drawCentered("ALARM", 16);
+        u8g2.drawBitmap(56, 24, 1, 8, iconSmile);
+        drawCentered("CH Stop  ADD Snooze", 58);
+    } while (u8g2.nextPage());
+
+    if (buttons.choosePress || buttons.minusPress) {
+        if (ms - alarmRingStart < QUICK_STOP_WINDOW_MS) stats.quickStops++;
+        stopMelody();
+        alarmSnoozing = false;
+        exitToNormal();
         return;
     }
 
-    if (checkMultiPress(BUTTON_ADD_PIN, BUTTON_MINUS_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        exitSettings(false);
-        return;
-    }
-
-    if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        settingStep++;
-        if (settingStep > 2) {
-            exitSettings(true);
-            return;
+    if (buttons.addPress || ms - alarmRingStart > ALARM_RING_MS) {
+        stopMelody();
+        stats.snoozeCount++;
+        if (ringAttempt >= MAX_SNOOZE_COUNT) {
+            alarmSnoozing = false;
+            exitToNormal();
+        } else {
+            ringAttempt++;
+            snoozeUntil = ms + SNOOZE_MINUTES * 60UL * 1000UL;
+            alarmSnoozing = true;
+            lcd.clear();
+            lcd.print(F("Snooze 10 min"));
+            delay(500);
+            exitToNormal();
         }
     }
+}
 
-    if (checkButtonHold(BUTTON_ADD_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: alarmHour = (alarmHour + 1) % 24; break;
-            case 1: alarmMinute = (alarmMinute + 1) % 60; break;
-            case 2: alarmTempThreshold++; if (alarmTempThreshold > 99) alarmTempThreshold = 99; break;
-        }
+void startMelody(byte idx) {
+    melodyIndex = idx % MELODY_COUNT;
+    melodyNote = 0;
+    melodyPlaying = true;
+    melodyNextTime = 0;
+}
+
+void stopMelody() {
+    melodyPlaying = false;
+    noTone(BUZZER_TONE_PIN);
+}
+
+void updateMelody() {
+    if (!melodyPlaying) return;
+    unsigned long ms = millis();
+    if (ms < melodyNextTime) return;
+
+    const int* notes = melodyBright;
+    const int* durs = durBright;
+    byte len = sizeof(melodyBright) / sizeof(melodyBright[0]);
+    if (melodyIndex == 1) {
+        notes = melodyRise;
+        durs = durRise;
+        len = sizeof(melodyRise) / sizeof(melodyRise[0]);
+    } else if (melodyIndex == 2) {
+        notes = melodyUrgent;
+        durs = durUrgent;
+        len = sizeof(melodyUrgent) / sizeof(melodyUrgent[0]);
     }
 
-    if (checkButtonHold(BUTTON_MINUS_PIN, btnMinusTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: alarmHour = (alarmHour + 23) % 24; break;
-            case 1: alarmMinute = (alarmMinute + 59) % 60; break;
-            case 2: alarmTempThreshold--; if (alarmTempThreshold < 0) alarmTempThreshold = 0; break;
-        }
-    }
-
-    displayLCDSetAlarm();
+    int freq = pgm_read_word_near(notes + melodyNote);
+    int dur = pgm_read_word_near(durs + melodyNote);
+    if (freq == NOTE_REST) noTone(BUZZER_TONE_PIN);
+    else tone(BUZZER_TONE_PIN, freq, dur - 15);
+    melodyNextTime = ms + dur;
+    melodyNote++;
+    if (melodyNote >= len) melodyNote = 0;
 }
 
 void handleStopwatch() {
-    unsigned long now = millis();
-
-    if (checkMultiPress(BUTTON_ADD_PIN, BUTTON_MINUS_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        exitSettings(false);
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
         return;
     }
-
-    // CHOOSE: 开始/暂停
-    if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
+    unsigned long ms = millis();
+    if (buttons.choosePress) {
         if (stopwatchRunning) {
-            stopwatchPausedTime += now - stopwatchStartTime;
+            stopwatchElapsed += ms - stopwatchStart;
             stopwatchRunning = false;
         } else {
-            stopwatchStartTime = now;
+            stopwatchStart = ms;
             stopwatchRunning = true;
         }
     }
-
-    // ADD: 重置
-    if (!stopwatchRunning && checkButtonPress(BUTTON_ADD_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        stopwatchPausedTime = 0;
-        stopwatchStartTime = 0;
+    if (buttons.addPress && stopwatchRunning && lapCount < MAX_LAPS) {
+        lapTimes[lapCount++] = stopwatchElapsed + ms - stopwatchStart;
     }
-
-    unsigned long elapsed = stopwatchRunning ?
-        (stopwatchPausedTime + now - stopwatchStartTime) :
-        stopwatchPausedTime;
-
-    displayLCDStopwatch(elapsed);
+    if (buttons.minusPress && !stopwatchRunning) {
+        stopwatchElapsed = 0;
+        lapCount = 0;
+    }
+    unsigned long elapsed = stopwatchRunning ? stopwatchElapsed + ms - stopwatchStart : stopwatchElapsed;
+    char buf[10];
+    formatDuration(elapsed / 1000UL, buf);
+    lcd.setCursor(0, 0);
+    lcd.print(stopwatchRunning ? F("Stopwatch RUN  ") : F("Stopwatch PAUSE"));
+    lcd.setCursor(0, 1);
+    lcd.print(buf);
+    lcd.print(F(" L"));
+    lcd.print(lapCount);
+    lcd.print("      ");
 }
 
 void handleCountdownSet() {
-    if (millis() - settingEntryTime > 30000) {
-        exitSettings(false);
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
         return;
     }
-
-    if (checkMultiPress(BUTTON_ADD_PIN, BUTTON_MINUS_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        exitSettings(false);
-        return;
-    }
-
-    if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
+    if (buttons.choosePress) {
         settingStep++;
         if (settingStep > 2) {
-            unsigned long total = (unsigned long)countdownHours*3600 + countdownMinutes*60 + countdownSeconds;
-            if (total > 0) {
-                currentMode = SystemMode::COUNTDOWN_RUNNING;
-                countdownTargetTime = millis() + total * 1000UL;
+            countdownRemaining = countdownH * 3600UL + countdownM * 60UL + countdownS;
+            if (countdownRemaining > 0) {
                 countdownRunning = true;
-                countdownBeeping = false;
-                lcd.clear();
+                countdownFinished = false;
+                countdownLastTick = millis();
+                enterMode(MODE_COUNTDOWN_RUN);
             } else {
                 settingStep = 0;
             }
             return;
         }
     }
-
-    if (checkButtonHold(BUTTON_ADD_PIN, btnAddTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: countdownHours = (countdownHours + 1) % 24; break;
-            case 1: countdownMinutes = (countdownMinutes + 1) % 60; break;
-            case 2: countdownSeconds = (countdownSeconds + 1) % 60; break;
-        }
+    int delta = buttons.addPress ? 1 : (buttons.minusPress ? -1 : 0);
+    if (delta != 0) {
+        if (settingStep == 0) countdownH = (countdownH + 24 + delta) % 24;
+        if (settingStep == 1) countdownM = (countdownM + 60 + delta) % 60;
+        if (settingStep == 2) countdownS = (countdownS + 60 + delta) % 60;
     }
-
-    if (checkButtonHold(BUTTON_MINUS_PIN, btnMinusTime, BUTTON_DEBOUNCE_DELAY)) {
-        settingEntryTime = millis();
-        switch (settingStep) {
-            case 0: countdownHours = (countdownHours + 23) % 24; break;
-            case 1: countdownMinutes = (countdownMinutes + 59) % 60; break;
-            case 2: countdownSeconds = (countdownSeconds + 59) % 60; break;
-        }
-    }
-
-    lcd.setCursor(0, 0); lcd.print("Set Timer:");
+    lcd.setCursor(0, 0);
+    lcd.print(F("Set Timer       "));
     lcd.setCursor(0, 1);
-    if (settingStep == 0) lcd.print(">"); else lcd.print(" ");
-    formatNum(1, 1, countdownHours, 2); lcd.print("H ");
-    if (settingStep == 1) lcd.print(">"); else lcd.print(" ");
-    formatNum(6, 1, countdownMinutes, 2); lcd.print("M ");
-    if (settingStep == 2) lcd.print(">"); else lcd.print(" ");
-    formatNum(11, 1, countdownSeconds, 2); lcd.print("S");
+    lcd.print(settingStep == 0 ? '>' : ' '); print2(countdownH); lcd.print('H');
+    lcd.print(settingStep == 1 ? '>' : ' '); print2(countdownM); lcd.print('M');
+    lcd.print(settingStep == 2 ? '>' : ' '); print2(countdownS); lcd.print('S');
+    lcd.print("     ");
 }
 
-void handleCountdownRunning() {
-    unsigned long now = millis();
-
-    // 结束处理
-    if (countdownBeeping) {
-        unsigned long beepDur = 3000;
-        unsigned long beepInt = 400;
-        if (now - countdownBeepStartTime > beepDur) {
-            countdownBeeping = false;
-            noTone(BUZZER_TONE_PIN);
-            exitSettings(false);
-            return;
-        }
-        if ((now - countdownBeepStartTime) / (beepInt/2) % 2 == 0) {
-            tone(BUZZER_TONE_PIN, ALARM_SOUND_FREQ, beepInt/2 - 20);
-        } else {
-            noTone(BUZZER_TONE_PIN);
-        }
-    } else if (countdownRunning) {
-        if (now >= countdownTargetTime) {
+void handleCountdownRun() {
+    if (buttons.addMinusCombo || buttons.minusPress) {
+        stopMelody();
+        exitToNormal();
+        return;
+    }
+    unsigned long ms = millis();
+    if (buttons.choosePress && !countdownFinished) {
+        countdownRunning = !countdownRunning;
+        countdownLastTick = ms;
+    }
+    if (countdownRunning && ms - countdownLastTick >= 1000) {
+        unsigned long ticks = (ms - countdownLastTick) / 1000;
+        countdownLastTick += ticks * 1000;
+        if (countdownRemaining > ticks) countdownRemaining -= ticks;
+        else {
+            countdownRemaining = 0;
             countdownRunning = false;
-            countdownBeeping = true;
-            countdownBeepStartTime = now;
-            tone(BUZZER_TONE_PIN, ALARM_SOUND_FREQ, 100);
+            countdownFinished = true;
+            countdownBeepStart = ms;
+            startMelody(2);
         }
     }
-
-    // 按键: CHOOSE暂停/继续, MINUS停止
-    if (checkButtonPress(BUTTON_CHOOSE_PIN, btnChooseTime, BUTTON_DEBOUNCE_DELAY)) {
-        if (countdownBeeping) {
-            countdownBeeping = false;
-            noTone(BUZZER_TONE_PIN);
-            exitSettings(false);
-        } else if (countdownRunning) {
-            countdownRunning = false;
-        } else if (now < countdownTargetTime) {
-            countdownRunning = true;
-        }
+    if (countdownFinished && ms - countdownBeepStart > 3000) {
+        stopMelody();
+        exitToNormal();
+        return;
     }
-
-    if (checkButtonPress(BUTTON_MINUS_PIN, btnMinusTime, BUTTON_DEBOUNCE_DELAY)) {
-        countdownRunning = false;
-        countdownBeeping = false;
-        noTone(BUZZER_TONE_PIN);
-        exitSettings(false);
-    }
-
-    unsigned long remaining = countdownBeeping ? 0 :
-        ((countdownRunning || now < countdownTargetTime) ?
-         (countdownTargetTime - now + 999) / 1000 : 0);
-
-    displayLCDCountdown(remaining, countdownBeeping);
+    char buf[10];
+    formatDuration(countdownRemaining, buf);
+    lcd.setCursor(0, 0);
+    lcd.print(countdownFinished ? F("Timer Done!     ") : (countdownRunning ? F("Countdown RUN   ") : F("Countdown PAUSE ")));
+    lcd.setCursor(0, 1);
+    lcd.print(buf);
+    lcd.print("        ");
 }
 
-// ==================== 按键检测函数 ====================
-bool checkButtonPress(int pin, unsigned long& lastTime, unsigned long debounce) {
-    if (digitalRead(pin) == LOW) {
-        if (millis() - lastTime > debounce) {
-            lastTime = millis();
-            return true;
-        }
+void handlePomodoro() {
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
+        return;
     }
-    return false;
-}
-
-bool checkButtonHold(int pin, unsigned long& lastTime, unsigned long interval) {
-    if (digitalRead(pin) == LOW) {
-        if (millis() - lastTime > interval) {
-            lastTime = millis();
-            return true;
-        }
-    }
-    return false;
-}
-
-bool checkLongPress(int pin, bool& state, unsigned long& startTime, unsigned long threshold) {
-    if (digitalRead(pin) == LOW) {
-        if (!state) {
-            state = true;
-            startTime = millis();
+    unsigned long ms = millis();
+    if (buttons.choosePress) {
+        if (pomoState == POMO_IDLE || pomoState == POMO_DONE) {
+            pomoState = POMO_FOCUS;
+            pomoRemaining = POMODORO_FOCUS_MIN * 60UL;
+            pomoLastTick = ms;
         } else {
-            if (millis() - startTime >= threshold) {
-                state = false;
-                return true;
+            pomoState = (pomoState == POMO_FOCUS) ? POMO_BREAK : POMO_FOCUS;
+            pomoRemaining = (pomoState == POMO_FOCUS ? POMODORO_FOCUS_MIN : POMODORO_BREAK_MIN) * 60UL;
+            pomoLastTick = ms;
+        }
+    }
+    if (buttons.minusPress) {
+        pomoState = POMO_IDLE;
+        pomoRemaining = POMODORO_FOCUS_MIN * 60UL;
+    }
+    if ((pomoState == POMO_FOCUS || pomoState == POMO_BREAK) && ms - pomoLastTick >= 1000) {
+        unsigned long ticks = (ms - pomoLastTick) / 1000;
+        pomoLastTick += ticks * 1000;
+        if (pomoRemaining > ticks) pomoRemaining -= ticks;
+        else {
+            if (pomoState == POMO_FOCUS) {
+                stats.focusSessions++;
+                stats.focusMinutes += POMODORO_FOCUS_MIN;
+                pomoState = POMO_BREAK;
+                pomoRemaining = POMODORO_BREAK_MIN * 60UL;
+                startMelody(1);
+            } else {
+                pomoState = POMO_DONE;
+                pomoRemaining = 0;
+                stopMelody();
             }
         }
-    } else {
-        state = false;
     }
-    return false;
+    char buf[10];
+    formatDuration(pomoRemaining, buf);
+    lcd.setCursor(0, 0);
+    if (pomoState == POMO_FOCUS) lcd.print(F("Focus Time      "));
+    else if (pomoState == POMO_BREAK) lcd.print(F("Break Time      "));
+    else if (pomoState == POMO_DONE) lcd.print(F("Pomodoro Done   "));
+    else lcd.print(F("Pomodoro Ready  "));
+    lcd.setCursor(0, 1);
+    lcd.print(buf);
+    lcd.print(F(" S"));
+    lcd.print(stats.focusSessions);
+    lcd.print("     ");
+
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        drawCentered(pomoState == POMO_FOCUS ? "FOCUS" : (pomoState == POMO_BREAK ? "BREAK" : "POMODORO"), 12);
+        byte total = (pomoState == POMO_BREAK) ? POMODORO_BREAK_MIN : POMODORO_FOCUS_MIN;
+        unsigned int full = total * 60U;
+        byte done = full > 0 ? (full - min((unsigned long)full, pomoRemaining)) * 120UL / full : 0;
+        u8g2.drawFrame(4, 28, 120, 12);
+        u8g2.drawBox(5, 29, done, 10);
+        drawCentered(buf, 55);
+    } while (u8g2.nextPage());
 }
 
-bool checkMultiPress(int pin1, int pin2, unsigned long& lastTime, unsigned long debounce) {
-    if (digitalRead(pin1) == LOW && digitalRead(pin2) == LOW) {
-        if (millis() - lastTime > debounce) {
-            lastTime = millis();
-            return true;
-        }
+void handleHabits() {
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
+        return;
     }
-    return false;
+    if (buttons.addPress) settingStep = (settingStep + 1) % HABIT_COUNT;
+    if (buttons.minusPress) settingStep = (settingStep + HABIT_COUNT - 1) % HABIT_COUNT;
+    if (buttons.choosePress) stats.habitMask ^= (1 << settingStep);
+
+    char label[9];
+    strcpy_P(label, habitText[settingStep]);
+    lcd.setCursor(0, 0);
+    lcd.print(F("Habit "));
+    lcd.print(settingStep + 1);
+    lcd.print('/');
+    lcd.print(HABIT_COUNT);
+    lcd.print("        ");
+    lcd.setCursor(0, 1);
+    lcd.print((stats.habitMask & (1 << settingStep)) ? F("[OK] ") : F("[  ] "));
+    lcd.print(label);
+    byte used = 5 + strlen(label);
+    while (used++ < 16) lcd.print(' ');
+
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        drawCentered("HABITS", 12);
+        drawCentered(label, 34);
+        drawCentered((stats.habitMask & (1 << settingStep)) ? "DONE" : "TODO", 54);
+    } while (u8g2.nextPage());
 }
 
-// ==================== 音乐播放 ====================
-#ifdef USE_MUSIC
-void playMusic() {
-    for (int i = 0; i < songLength; i++) {
-        if (digitalRead(BUTTON_CHOOSE_PIN)==LOW || digitalRead(BUTTON_ADD_PIN)==LOW || digitalRead(BUTTON_MINUS_PIN)==LOW) {
-            noTone(BUZZER_TONE_PIN);
-            return;
+void resetGame() {
+    basketX = 56;
+    gameScore = 0;
+    gameLives = 3;
+    gameRunning = false;
+    star.x = random(0, 120);
+    star.y = 0;
+    star.speed = 2;
+}
+
+void handleGame() {
+    if (buttons.addMinusCombo || buttons.chooseLong) {
+        exitToNormal();
+        return;
+    }
+    if (buttons.choosePress) {
+        if (gameLives == 0) resetGame();
+        gameRunning = !gameRunning;
+        if (gameRunning && stats.gamesPlayed < 255) stats.gamesPlayed++;
+    }
+    if (buttons.addPress && basketX < 108) basketX += 6;
+    if (buttons.minusPress && basketX > 0) basketX -= 6;
+
+    if (gameRunning && millis() - lastGameTick > 90) {
+        lastGameTick = millis();
+        star.y += star.speed;
+        if (star.y >= 55) {
+            if (star.x + 4 >= basketX && star.x <= basketX + 20) {
+                gameScore++;
+                tone(BUZZER_TONE_PIN, NOTE_C5, 50);
+            } else if (gameLives > 0) {
+                gameLives--;
+                tone(BUZZER_TONE_PIN, NOTE_D4, 80);
+            }
+            star.x = random(0, 120);
+            star.y = 0;
+            star.speed = 2 + min((byte)3, (byte)(gameScore / 5));
+            if (gameLives == 0) gameRunning = false;
         }
+    }
+    lcd.setCursor(0, 0);
+    lcd.print(gameLives == 0 ? F("Game Over       ") : (gameRunning ? F("Catch Stars RUN ") : F("Catch Stars PAU ")));
+    lcd.setCursor(0, 1);
+    lcd.print(F("Score "));
+    lcd.print(gameScore);
+    lcd.print(F(" Life "));
+    lcd.print(gameLives);
+    lcd.print("   ");
+    drawGameOLED();
+}
 
-        int freq = pgm_read_word_near(melody + i);
-        int dur = pgm_read_word_near(durations + i);
+void drawGameOLED() {
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_5x8_tf);
+        u8g2.setCursor(0, 8);
+        u8g2.print("S:");
+        u8g2.print(gameScore);
+        u8g2.setCursor(96, 8);
+        u8g2.print("L:");
+        u8g2.print(gameLives);
+        u8g2.drawLine(0, 10, 127, 10);
+        u8g2.drawStr(star.x, star.y + 16, "*");
+        u8g2.drawBox(basketX, 58, 22, 4);
+        u8g2.drawFrame(basketX + 2, 54, 18, 4);
+        if (!gameRunning) drawCentered(gameLives == 0 ? "GAME OVER" : "PRESS CHOOSE", 36);
+    } while (u8g2.nextPage());
+}
 
-        if (freq != NOTE_REST) {
-            tone(BUZZER_TONE_PIN, freq, dur * 0.9);
+void checkSpecialDay() {
+    if (lastSpecialDay == nowTime.day) return;
+    byte type = 0;
+    if (nowTime.month == 1 && nowTime.day == 1) type = 1;
+    else if (nowTime.month == 5 && nowTime.day == 1) type = 2;
+    else if (nowTime.month == cfg.birthdayMonth && nowTime.day == cfg.birthdayDay) type = 3;
+    if (type != 0 && nowTime.hour >= 8) showSpecialDay(type);
+}
+
+void showSpecialDay(byte type) {
+    lastSpecialDay = nowTime.day;
+    mode = MODE_SPECIAL_DAY;
+    settingStep = type;
+    lastLCDUpdate = millis();
+    lcd.clear();
+    startMelody(type == 3 ? 0 : 1);
+}
+
+void handleSpecialDay() {
+    if (buttons.choosePress || buttons.addMinusCombo || millis() - lastLCDUpdate > SPECIAL_SHOW_MS) {
+        stopMelody();
+        exitToNormal();
+        return;
+    }
+    if (lastLCDUpdate == 0) lastLCDUpdate = millis();
+    lcd.setCursor(0, 0);
+    if (settingStep == 1) lcdPrintPadded("Happy New Year");
+    else if (settingStep == 2) lcdPrintPadded("Happy May Day");
+    else lcdPrintPadded("Happy Birthday");
+    lcd.setCursor(0, 1);
+    lcdPrintPadded("Best wishes!");
+    drawSpecialOLED(settingStep);
+}
+
+void checkDailySummary() {
+    if (lastSummaryDay == nowTime.day) return;
+    if (nowTime.hour == DAILY_SUMMARY_HOUR && nowTime.minute == 0 && nowTime.second == 0) {
+        showDailySummary(true);
+    }
+}
+
+void showDailySummary(bool markShown) {
+    if (markShown) lastSummaryDay = nowTime.day;
+    mode = MODE_DAILY_SUMMARY;
+    lastLCDUpdate = millis();
+    lcd.clear();
+}
+
+void handleDailySummary() {
+    if (buttons.choosePress || buttons.addMinusCombo || millis() - lastLCDUpdate > SUMMARY_SHOW_MS) {
+        exitToNormal();
+        return;
+    }
+    if (lastLCDUpdate == 0) lastLCDUpdate = millis();
+    lcd.setCursor(0, 0);
+    if (stats.focusMinutes >= 50) lcdPrintPadded("Great Focus!");
+    else if (stats.quickStops > 0 && stats.snoozeCount == 0) lcdPrintPadded("Good Control!");
+    else lcdPrintPadded("Keep Going :)");
+    lcd.setCursor(0, 1);
+    lcd.print(F("F"));
+    lcd.print(stats.focusMinutes);
+    lcd.print(F(" Zz"));
+    lcd.print(stats.snoozeCount);
+    lcd.print(F(" G"));
+    lcd.print(stats.gamesPlayed);
+    lcd.print(F(" H"));
+    byte habitDone = 0;
+    for (byte i = 0; i < HABIT_COUNT; i++) if (stats.habitMask & (1 << i)) habitDone++;
+    lcd.print(habitDone);
+    lcd.print("   ");
+    drawSummaryOLED();
+}
+
+void drawOLEDClock() {
+    float secAngle = (nowTime.second * 6.0f - 90.0f) * DEG_TO_RAD;
+    float minAngle = ((nowTime.minute + nowTime.second / 60.0f) * 6.0f - 90.0f) * DEG_TO_RAD;
+    float hourAngle = (((nowTime.hour % 12) + nowTime.minute / 60.0f) * 30.0f - 90.0f) * DEG_TO_RAD;
+
+    u8g2.firstPage();
+    do {
+        u8g2.drawCircle(64, 32, 28);
+        u8g2.drawCircle(64, 32, 27);
+        for (byte i = 0; i < 12; i++) {
+            float a = (i * 30.0f - 90.0f) * DEG_TO_RAD;
+            int x1 = 64 + 24 * cos(a);
+            int y1 = 32 + 24 * sin(a);
+            int x2 = 64 + 27 * cos(a);
+            int y2 = 32 + 27 * sin(a);
+            u8g2.drawLine(x1, y1, x2, y2);
+        }
+        u8g2.drawLine(64, 32, 64 + 15 * cos(hourAngle), 32 + 15 * sin(hourAngle));
+        u8g2.drawLine(64, 32, 64 + 21 * cos(minAngle), 32 + 21 * sin(minAngle));
+        u8g2.drawLine(64, 32, 64 + 25 * cos(secAngle), 32 + 25 * sin(secAngle));
+        u8g2.drawDisc(64, 32, 2);
+    } while (u8g2.nextPage());
+}
+
+void drawSpecialOLED(byte type) {
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        if (type == 1) {
+            drawCentered("NEW YEAR", 12);
+            drawFireworks();
+        } else if (type == 2) {
+            drawCentered("MAY DAY", 12);
+            u8g2.drawBitmap(60, 24, 1, 16, iconGift);
         } else {
-            noTone(BUZZER_TONE_PIN);
+            drawCentered("BIRTHDAY", 12);
+            u8g2.drawBitmap(60, 24, 1, 16, iconCake);
         }
-
-        delay(dur);
-    }
-    noTone(BUZZER_TONE_PIN);
+        drawCentered("Best Wishes", 60);
+    } while (u8g2.nextPage());
 }
-#endif
+
+void drawFireworks() {
+    byte phase = (millis() / 200) % 4;
+    for (byte c = 0; c < 3; c++) {
+        byte cx = 28 + c * 34;
+        byte cy = 30 + (c % 2) * 8;
+        for (byte i = 0; i < 8; i++) {
+            float a = i * 45.0f * DEG_TO_RAD;
+            byte r = 3 + phase * 3;
+            u8g2.drawLine(cx, cy, cx + r * cos(a), cy + r * sin(a));
+        }
+    }
+}
+
+void drawSummaryOLED() {
+    u8g2.firstPage();
+    do {
+        u8g2.setFont(u8g2_font_6x12_tf);
+        drawCentered("TODAY", 12);
+        u8g2.drawBitmap(60, 20, 1, 8, iconSmile);
+        u8g2.setCursor(10, 46);
+        u8g2.print("Focus ");
+        u8g2.print(stats.focusMinutes);
+        u8g2.print(" min");
+        u8g2.setCursor(10, 60);
+        byte habitDone = 0;
+        for (byte i = 0; i < HABIT_COUNT; i++) if (stats.habitMask & (1 << i)) habitDone++;
+        u8g2.print("Zz ");
+        u8g2.print(stats.snoozeCount);
+        u8g2.print(" Habit ");
+        u8g2.print(habitDone);
+    } while (u8g2.nextPage());
+}
+
+void drawCentered(const char* text, byte y) {
+    int w = u8g2.getStrWidth(text);
+    u8g2.drawStr((128 - w) / 2, y, text);
+}
