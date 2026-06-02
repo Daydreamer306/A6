@@ -42,12 +42,33 @@
 // ==================== 常量定义 ====================
 #define BUTTON_DEBOUNCE_DELAY 200      // 按键消抖延时(ms)
 #define BUTTON_LONGTIME_MULTIPLE 7      // 长按倍数
+#define BUTTON_LONG_PRESS_MS 1200       // 长按阈值(ms)
+#define BUTTON_COMBO_DELAY 600          // 组合键间隔(ms)
 #define DEFAULT_ALARM_TEMP 40.0f       // 默认温度报警阈值(°C)
 #define HOURLY_CHIME_FREQ 2093          // 整点报时频率(Hz)
 #define ALARM_SOUND_FREQ 2093           // 闹钟报警频率(Hz)
 #define ALARM_DURATION 5000             // 闹钟持续时间(ms)
 #define HOURLY_CHIME_DURATION 500       // 整点报时持续时间(ms)
 #define TEMP_ALARM_DURATION 500         // 温度报警持续时间(ms)
+
+// ==================== Fancy 功能参数 ====================
+#define EEPROM_MAGIC 0x43
+#define EEPROM_VERSION 1
+#define MAX_ALARMS 3
+#define MELODY_COUNT 3
+#define MAX_SNOOZE_COUNT 3
+#define SNOOZE_MINUTES 10
+#define ALARM_RING_MS 30000UL
+#define QUICK_STOP_WINDOW_MS 8000UL
+#define MAX_LAPS 3
+#define HABIT_COUNT 3
+#define POMODORO_FOCUS_MIN 25
+#define POMODORO_BREAK_MIN 5
+#define DAILY_SUMMARY_HOUR 23
+#define SPECIAL_SHOW_MS 12000UL
+#define SUMMARY_SHOW_MS 12000UL
+#define DEFAULT_BIRTHDAY_MONTH 9
+#define DEFAULT_BIRTHDAY_DAY 1
 
 // ==================== 音符频率定义 ====================
 #define NOTE_C4  262
